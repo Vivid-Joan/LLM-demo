@@ -1,13 +1,16 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
+	"strings"
 	"sync"
+	"time"
 )
 
 // define model config
@@ -56,33 +59,64 @@ func main() {
 		},
 	}
 	// get user input
-	question := "请介绍一下Go语言的特点？"
-	fmt.Println("正在向大模型提问……")
-	// call model API
-	var wg sync.WaitGroup
-	resultChan := make(chan ChatResponse, len(models))
-
-	for _, cfg := range models {
-		wg.Add(1)
-		go func(m ModelConfig) {
-			defer wg.Done()
-			resp := callLLM(m, question)
-			resultChan <- resp
-		}(cfg)
-	}
-
-	go func() {
-		wg.Wait()
-		close(resultChan)
-	}()
-
-	// collect results
-	for res := range resultChan {
-		if res.Error != nil {
-			fmt.Printf("模型 %s 调用失败: %v\n", res.ModelName, res.Error)
-		} else {
-			fmt.Printf("模型 %s 的回答: %s\n", res.ModelName, res.Content)
+	fmt.Println("多模型聚合助手已启动(输入'q'退出)")
+	fmt.Println("-------------------------------")
+	reader := bufio.NewReader(os.Stdin)
+	for {
+		fmt.Print("\n请输入问题: ")
+		question, err := reader.ReadString('\n')
+		if err != nil {
+			fmt.Printf("读取输入失败: %v\n", err)
+			continue
 		}
+		question = strings.TrimSpace(question)
+		if question == "q" {
+			fmt.Println("退出程序")
+			break
+		}
+
+		if question == "" {
+			continue
+		}
+
+		fmt.Printf("\n正在向 %d 个模型提问……\n", len(models))
+
+		// call model API
+		var wg sync.WaitGroup
+		resultChan := make(chan ChatResponse, len(models))
+		startTime := time.Now()
+
+		for _, cfg := range models {
+			wg.Add(1)
+			go func(m ModelConfig) {
+				defer wg.Done()
+				resp := callLLM(m, question)
+				resultChan <- resp
+			}(cfg)
+		}
+
+		go func() {
+			wg.Wait()
+			close(resultChan)
+		}()
+
+		fmt.Println("-------------------------------")
+		// collect results
+		count := 0
+		for res := range resultChan {
+			count++
+			if res.Error != nil {
+				fmt.Printf("模型 [%s] 调用失败: %v\n", res.ModelName, res.Error)
+			} else {
+				fmt.Printf("模型 [%s] (耗时 %.2fs):\n%s\n", res.ModelName, time.Since(startTime).Seconds(), res.Content)
+			}
+
+			if count < len(models) {
+				fmt.Println("----")
+			}
+		}
+		fmt.Println("-------------------------------")
+		fmt.Printf("所有模型响应已收集 (总耗时 %.2fs)\n", time.Since(startTime).Seconds())
 	}
 }
 
