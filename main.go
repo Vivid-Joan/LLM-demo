@@ -23,8 +23,9 @@ type ModelConfig struct {
 
 // define request struct
 type ChatRequest struct {
-	Model   string    `json:"model"`
-	Message []Message `json:"messages"`
+	Model    string    `json:"model"`
+	Messages []Message `json:"messages"`
+	Stream   bool      `json:"stream"`
 }
 
 type Message struct {
@@ -49,6 +50,7 @@ type ChatCompletionResponse struct {
 }
 
 var historyMap = make(map[string][]Message)
+var printMutex sync.Mutex
 
 func main() {
 	// init model config
@@ -66,7 +68,7 @@ func main() {
 	fmt.Println("-------------------------------")
 	reader := bufio.NewReader(os.Stdin)
 	for {
-		fmt.Print("\n请输入问题: ")
+		fmt.Print("\n👤 你: ")
 		question, err := reader.ReadString('\n')
 		if err != nil {
 			fmt.Printf("读取输入失败: %v\n", err)
@@ -92,14 +94,14 @@ func main() {
 
 		// call model API
 		var wg sync.WaitGroup
-		resultChan := make(chan ChatResponse, len(models))
+		resultChan := make(chan string, len(models))
 		startTime := time.Now()
-
+		fmt.Println("-------------------------------")
 		for _, cfg := range models {
 			wg.Add(1)
 			go func(m ModelConfig) {
 				defer wg.Done()
-				resp := callLLMWithHistory(m, question)
+				resp := callLLMStream(m, question)
 				resultChan <- resp
 			}(cfg)
 		}
@@ -109,25 +111,18 @@ func main() {
 			close(resultChan)
 		}()
 
-		fmt.Println("-------------------------------")
 		// collect results
-		count := 0
+		var finalResults []string
 		for res := range resultChan {
-			count++
-			if res.Error != nil {
-				fmt.Printf("❌模型 [%s] 调用失败: %v\n", res.ModelName, res.Error)
-			} else {
-				fmt.Printf("✅模型 [%s] (耗时 %.2fs):\n%s\n", res.ModelName, time.Since(startTime).Seconds(), res.Content)
-				// update history
-				historyMap[res.ModelName] = append(historyMap[res.ModelName], Message{
-					Role:    "assistant",
-					Content: res.Content,
-				})
-			}
+			finalResults = append(finalResults, res)
+		}
 
-			if count < len(models) {
-				fmt.Println("----")
-			}
+		for i, text := range finalResults {
+			modelName := models[i].Name
+			historyMap[modelName] = append(historyMap[modelName], Message{
+				Role:    "assistant",
+				Content: text,
+			})
 		}
 		fmt.Println("-------------------------------")
 		fmt.Printf("所有模型响应已收集 (总耗时 %.2fs)\n", time.Since(startTime).Seconds())
@@ -138,7 +133,7 @@ func callLLM(cfg ModelConfig, prompt string) ChatResponse {
 	// create request body
 	reqBody := ChatRequest{
 		Model: cfg.Model,
-		Message: []Message{
+		Messages: []Message{
 			{
 				Role:    "user",
 				Content: prompt,
@@ -215,8 +210,8 @@ func callLLMWithHistory(cfg ModelConfig, prompt string) ChatResponse {
 		Content: prompt,
 	})
 	reqBody := ChatRequest{
-		Model:   cfg.Model,
-		Message: messages,
+		Model:    cfg.Model,
+		Messages: messages,
 	}
 
 	jsonData, err := json.Marshal(reqBody)
@@ -273,4 +268,113 @@ func callLLMWithHistory(cfg ModelConfig, prompt string) ChatResponse {
 		ModelName: cfg.Name,
 		Content:   answer,
 	}
+}
+
+func callLLMStream(cfg ModelConfig, prompt string) string {
+	// Get the conversation history for this model
+	var messages []Message
+	if history, exists := historyMap[cfg.Name]; exists {
+		messages = append(messages, history...)
+	}
+
+	// create request body
+	messages = append(messages, Message{
+		Role:    "user",
+		Content: prompt,
+	})
+	reqBody := ChatRequest{
+		Model:    cfg.Model,
+		Messages: messages,
+		Stream:   true,
+	}
+
+	jsonData, err := json.Marshal(reqBody)
+	if err != nil {
+		return fmt.Sprintf("❌[%s]failed to marshal request: %v", cfg.Name, err)
+	}
+
+	// create HTTP request
+	req, err := http.NewRequest("POST", cfg.BaseURL, bytes.NewBuffer(jsonData))
+	if err != nil {
+		return fmt.Sprintf("❌[%s]failed to create request: %v", cfg.Name, err)
+	}
+
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+cfg.Key)
+
+	// send request
+	client := &http.Client{Timeout: 120 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Sprintf("❌[%s]failed to send request: %v", cfg.Name, err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		return fmt.Sprintf("❌[%s]non-200 response: [%d] %s", cfg.Name, resp.StatusCode, string(body))
+	}
+
+	//stream read
+	printMutex.Lock()
+	fmt.Printf("🤖 [%s]: ", cfg.Name)
+	printMutex.Unlock()
+
+	// parse response
+	var fullContent strings.Builder
+	reader := bufio.NewReader(resp.Body)
+	for {
+		line, err := reader.ReadBytes('\n')
+		if err != nil {
+			if err == io.EOF {
+				break
+			}
+			return fmt.Sprintf("❌[%s]failed to read stream : %v", cfg.Name, err)
+		}
+
+		lineStr := strings.TrimSpace(string(line))
+		// skip empty line
+		if lineStr == "" {
+			continue
+		}
+
+		// parse SSE data
+		jsonStr := lineStr
+		if strings.HasPrefix(lineStr, "data: ") {
+			jsonStr = strings.TrimPrefix(lineStr, "data: ")
+		}
+
+		// handle end of stream
+		if jsonStr == "[DONE]" {
+			break
+		}
+
+		// parse json
+		var chunk map[string]interface{}
+		if err := json.Unmarshal([]byte(jsonStr), &chunk); err != nil {
+			continue
+		}
+
+		if choices, ok := chunk["choices"].([]interface{}); ok && len(choices) > 0 {
+			if choice, ok := choices[0].(map[string]interface{}); ok {
+				if delta, ok := choice["delta"].(map[string]interface{}); ok {
+					if content, ok := delta["content"].(string); ok {
+						printMutex.Lock()
+						fmt.Print(content)
+						// force flash
+						os.Stdout.Write([]byte{})
+						printMutex.Unlock()
+
+						fullContent.WriteString(content)
+					}
+				}
+			}
+		}
+	}
+
+	printMutex.Lock()
+	fmt.Println()
+	printMutex.Unlock()
+
+	return fullContent.String()
 }
